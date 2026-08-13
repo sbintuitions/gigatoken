@@ -14,7 +14,7 @@
 
 use gigatoken_rs::load_tokenizer::hf::{HfTokenizer, load_hf_slice};
 use gigatoken_rs::load_tokenizer::hub;
-use gigatoken_rs::{WorkerPool, encode_docs_ragged, sp_encode_docs_ragged};
+use gigatoken_rs::{WorkerPool, encode_docs_ragged, sp_encode_docs_ragged, unigram_encode_docs_ragged};
 use std::hint::black_box;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -66,6 +66,20 @@ fn main() {
             );
             let start = Instant::now();
             let (ids, lens) = sp_encode_docs_ragged(tokenizer, &[text]);
+            black_box((&ids, lens));
+            (ids.len(), start.elapsed().as_secs_f64())
+        }
+        HfTokenizer::Unigram(tokenizer) => {
+            let text = match std::str::from_utf8(&input) {
+                Ok(text) => text,
+                Err(e) => std::str::from_utf8(&input[..e.valid_up_to()]).unwrap(),
+            };
+            eprintln!(
+                "Encoding (Unigram, 1 document, {} threads)...",
+                rayon::current_num_threads()
+            );
+            let start = Instant::now();
+            let (ids, lens) = unigram_encode_docs_ragged(tokenizer, &[text]).unwrap();
             black_box((&ids, lens));
             (ids.len(), start.elapsed().as_secs_f64())
         }

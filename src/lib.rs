@@ -9,9 +9,10 @@ pub mod pretokenize;
 #[cfg(test)]
 pub(crate) mod test_hub;
 pub(crate) mod token;
-pub use crate::batch::{WorkerPool, encode_docs_ragged, sp_encode_docs_ragged};
+pub use crate::batch::{WorkerPool, encode_docs_ragged, sp_encode_docs_ragged, unigram_encode_docs_ragged};
 pub use crate::bpe::Tokenizer;
 pub use crate::bpe::sentencepiece::EncodeState;
+pub use crate::bpe::unigram::UnigramEncodeState;
 pub mod load_tokenizer;
 
 use crate::batch::{

@@ -87,6 +87,26 @@ fn main() {
             }
             eprintln!("cache: {} units", state.cache_size());
         }
+        HfTokenizer::Unigram(tokenizer) => {
+            // Like the SP arm: Unigram encoding takes str input too; the
+            // state is DP scratch only (Unigram has no unit cache).
+            let text = match std::str::from_utf8(buf) {
+                Ok(text) => text,
+                Err(e) => std::str::from_utf8(&buf[..e.valid_up_to()]).unwrap(),
+            };
+            let mut state = gigatoken_rs::UnigramEncodeState::new();
+            for pass in 0..passes {
+                out.clear();
+                let start = Instant::now();
+                let out_ref = &mut out;
+                tokenizer
+                    .encode_raw_cb(&mut state, text, &mut |tokens| {
+                        out_ref.extend(tokens.iter().map(|t| t.0))
+                    })
+                    .unwrap();
+                report_pass(pass, out.len(), size_gb, start);
+            }
+        }
     }
     if let Some(path) = dump_path {
         let bytes: Vec<u8> = out.iter().flat_map(|t| t.to_le_bytes()).collect();

@@ -33,9 +33,6 @@ const SP_MARK: &str = "\u{2581}";
 /// vocab score to rank unknown chars behind every known piece.
 const UNK_PENALTY: f64 = 10.0;
 
-/// `best_from` sentinel: the DP node has no predecessor yet.
-const NO_FROM: u32 = u32::MAX;
-
 /// A tokenizer mirroring HuggingFace's Unigram model with (optionally)
 /// SentencePiece byte fallback. Holds the immutable model data; encoding
 /// scratch lives in [`UnigramEncodeState`].
@@ -61,13 +58,12 @@ pub struct UnigramTokenizer {
     pub(crate) byte_fallback: bool,
     /// Token id of each byte's `<0xHH>` entry (None when absent).
     pub(crate) byte_fallback_ids: [Option<TokenId>; 256],
-    /// Aho-Corasick automaton over the piece strings (HF uses a trie's
-    /// common-prefix search; matches land on char boundaries either way
-    /// since pieces are valid UTF-8 strings).
-    matcher: aho_corasick::AhoCorasick,
-    /// Match pattern index → token id (last-wins on duplicated pieces, so a
-    /// match maps the way HF's `token_to_ids` lookup would).
-    pattern_ids: Vec<TokenId>,
+    /// Double-array Aho-Corasick automaton over the piece strings; one
+    /// overlapping scan reports every match in the text (matches land on
+    /// char boundaries anyway, pieces being valid UTF-8). Measured much
+    /// faster here than aho-corasick's contiguous NFA overlapping scan.
+    /// Match values are token ids already (deduplicated last-wins at build).
+    matcher: daachorse::bytewise::DoubleArrayAhoCorasick<u32>,
     /// Added tokens with `normalized: false`, matched in the raw input.
     pub(crate) added_tokens: Vec<AddedTokenSpec>,
     /// Added tokens with `normalized: true`, matched (with pre-normalized
@@ -162,21 +158,19 @@ impl UnigramTokenizer {
             min_score = min_score.min(score);
         }
 
-        // Empty pieces can sit in `pieces`/token_to_ids (HF keeps them) but
-        // are no match candidates: a zero-length arc would loop the DP.
-        let mut patterns: Vec<&[u8]> = Vec::with_capacity(pieces.len());
-        let mut pattern_ids: Vec<TokenId> = Vec::with_capacity(pieces.len());
+        // Matcher over the piece strings, deduplicated by content with the
+        // token_to_ids id (last-wins) as the value. Empty pieces can sit in
+        // `pieces`/token_to_ids (HF keeps them) but are no match candidates:
+        // a zero-length arc would loop the DP.
+        let mut uniq: HashMap<&[u8], u32, FxBuildHasher> =
+            HashMap::with_capacity_and_hasher(pieces.len(), FxBuildHasher);
         for piece in &pieces {
-            if piece.is_empty() {
-                continue;
+            if !piece.is_empty() {
+                uniq.insert(piece.as_bytes(), token_to_ids[&**piece].0);
             }
-            patterns.push(piece.as_bytes());
-            pattern_ids.push(token_to_ids[&**piece]);
         }
-        let matcher = aho_corasick::AhoCorasick::builder()
-            .match_kind(aho_corasick::MatchKind::Standard)
-            .build(&patterns)
-            .expect("unigram matcher automaton");
+        let matcher = daachorse::bytewise::DoubleArrayAhoCorasick::with_values(uniq)
+            .map_err(|e| eyre::eyre!("failed to build unigram matcher: {e}"))?;
 
         let mut byte_fallback_ids = [None; 256];
         if byte_fallback {
@@ -216,7 +210,6 @@ impl UnigramTokenizer {
             byte_fallback,
             byte_fallback_ids,
             matcher,
-            pattern_ids,
             added_tokens,
             norm_added_tokens,
             norm_ops,
@@ -380,69 +373,75 @@ impl UnigramTokenizer {
         if input.is_empty() {
             return Ok(());
         }
-        let size = input.len();
-        if state.matches.len() < size + 1 {
-            state.matches.resize(size + 1, Vec::new());
+        let bytes = input.as_bytes();
+        let size = bytes.len();
+        state.begin(size);
+
+        // Match collection: one overlapping scan of the whole text, bucketed
+        // per start position; only positions that received a match get
+        // cleared (via `touched`), never a sweep over all positions. Buckets
+        // keep capacity across encodes. Both are detached from `state` so it
+        // stays borrowable in the DP loop.
+        let mut matches = std::mem::take(&mut state.matches);
+        let mut touched = std::mem::take(&mut state.touched);
+        if matches.len() < size + 1 {
+            matches.resize(size + 1, Vec::new());
         }
-        for bucket in &mut state.matches[..=size] {
-            bucket.clear();
+        for m in self.matcher.find_overlapping_iter(bytes) {
+            let bucket = &mut matches[m.start()];
+            if bucket.is_empty() {
+                touched.push(m.start() as u32);
+            }
+            bucket.push(((m.end() - m.start()) as u32, TokenId::from(m.value())));
         }
-        for m in self.matcher.find_overlapping_iter(input.as_bytes()) {
-            state.matches[m.start()].push((
-                (m.end() - m.start()) as u32,
-                self.pattern_ids[m.pattern().as_usize()],
-            ));
-        }
-        state.best_id.resize(size + 1, 0);
-        state.best_from.resize(size + 1, NO_FROM);
-        state.best_score.resize(size + 1, 0.0);
-        state.best_from.fill(NO_FROM);
 
         let unk_score = self.min_score - UNK_PENALTY;
+        let scores = &self.scores;
         let mut starts_at = 0usize;
         while starts_at < size {
-            let best_path_score_till_here = state.best_score[starts_at];
-            let mblen = input[starts_at..].chars().next().unwrap().len_utf8();
+            let till = state.score_of(starts_at);
+            let mblen = UTF8_LEN[bytes[starts_at] as usize] as usize;
             let mut has_single_node = false;
-            for &(len, id) in &state.matches[starts_at] {
-                let key_pos = starts_at + len as usize;
-                let candidate = self.scores[id.0 as usize] + best_path_score_till_here;
-                if state.best_from[key_pos] == NO_FROM || candidate > state.best_score[key_pos] {
-                    state.best_score[key_pos] = candidate;
-                    state.best_from[key_pos] = starts_at as u32;
-                    state.best_id[key_pos] = id.0;
-                }
-                if len as usize == mblen {
-                    has_single_node = true;
-                }
+            for &(len, id) in &matches[starts_at] {
+                state.update(starts_at + len as usize, scores[id.0 as usize] + till, starts_at, id.0);
+                has_single_node |= len as usize == mblen;
             }
             if !has_single_node {
-                let target = starts_at + mblen;
-                let candidate = unk_score + best_path_score_till_here;
-                if state.best_from[target] == NO_FROM || candidate > state.best_score[target] {
-                    state.best_score[target] = candidate;
-                    state.best_from[target] = starts_at as u32;
-                    state.best_id[target] =
-                        self.unk_id.ok_or_else(missing_unk_err)?.0;
-                }
+                let Some(unk_id) = self.unk_id else {
+                    for &p in &touched {
+                        matches[p as usize].clear();
+                    }
+                    touched.clear();
+                    state.touched = touched;
+                    state.matches = matches;
+                    return Err(missing_unk_err());
+                };
+                state.update(starts_at + mblen, unk_score + till, starts_at, unk_id.0);
             }
             starts_at += mblen;
         }
 
+        // Buckets empty between encodes: only positions that received a
+        // match get cleared.
+        for &p in &touched {
+            matches[p as usize].clear();
+        }
+        touched.clear();
+        state.touched = touched;
+        state.matches = matches;
+
         // Backtrack into spans (id, start, end), fused-unk runs extended
         // backwards to one span — HF pushes each unk node's string onto a
         // reversed buffer and concats, which is the same span.
-        state.spans.clear();
         let mut ends_at = size;
         while ends_at > 0 {
-            let from = state.best_from[ends_at];
-            // A from = NO_FROM here means the position was unreachable
-            // (only possible without unk arcs, which already errored above).
-            if from == NO_FROM {
+            // Unwritten here means unreachable — only possible without unk
+            // arcs, which already errored above.
+            if !state.written(ends_at) {
                 return Err(missing_unk_err());
             }
-            let from = from as usize;
-            let id = state.best_id[ends_at];
+            let from = state.nodes[ends_at].from as usize;
+            let id = state.nodes[ends_at].id;
             match (self.unk_id, state.spans.last_mut()) {
                 (Some(unk), Some((span_id, span_start, _)))
                     if id == unk.0 && *span_id == unk.0 && *span_start == ends_at as u32 =>
@@ -607,23 +606,128 @@ fn find_added_token<'s>(
     best
 }
 
-/// Per-thread scratch for the Viterbi DP (no unit cache: the DP cost is in
-/// the match collection, which a pretoken cache would not skip).
-#[derive(Default)]
+/// UTF-8 character byte length from the lead byte — `starts_at` is always a
+/// char boundary (advanced by it), so the continuation-byte case (1) is
+/// unreachable in practice.
+const UTF8_LEN: [u32; 256] = {
+    let mut t = [1u32; 256];
+    let mut b = 0xC0;
+    loop {
+        if b > 0xDF {
+            break;
+        }
+        t[b] = 2;
+        b += 1;
+    }
+    let mut b = 0xE0;
+    loop {
+        if b > 0xEF {
+            break;
+        }
+        t[b] = 3;
+        b += 1;
+    }
+    let mut b = 0xF0;
+    loop {
+        if b > 0xFF {
+            break;
+        }
+        t[b] = 4;
+        b += 1;
+    }
+    t
+};
+
+/// One packed Viterbi node record: DP candidates touch a node's score,
+/// from, and id on every update, so keeping them in one cacheline (vs 4
+/// separate array lanes) turns 4 scattered loads into 1.
+#[derive(Clone, Copy)]
+struct DpNode {
+    score: f64,
+    from: u32,
+    id: u32,
+    /// Stamp of the encode the record belongs to; current iff == cur_epoch.
+    epoch: u32,
+}
+
+/// Per-thread scratch for the Viterbi DP: the node array is "cleared" for
+/// a fresh encode by bumping a generation stamp (`begin`), not by writing
+/// to it; the match buckets keep their capacity across encodes. There is
+/// no unit cache — Unigram's absolute score accumulation makes ties
+/// context-sensitive, so cached substring results could flip tie breaks.
 pub struct UnigramEncodeState {
-    /// Per byte-start matches as `(byte_len, token id)`.
+    /// Per byte-start matches as `(byte_len, token id)`. Invariant: every
+    /// bucket is EMPTY between encodes, cleared through `touched`.
     matches: Vec<Vec<(u32, TokenId)>>,
-    best_id: Vec<u32>,
-    /// Best predecessor byte position per byte-end; NO_FROM = none yet.
-    best_from: Vec<u32>,
-    best_score: Vec<f64>,
+    /// Start positions that received ≥1 match in the current encode.
+    touched: Vec<u32>,
+    /// DP nodes indexed by byte position (see [`DpNode`]).
+    nodes: Vec<DpNode>,
+    cur_epoch: u32,
     /// Backtracked (id, start, end) spans, built in reverse text order.
     spans: Vec<(u32, u32, u32)>,
 }
 
 impl UnigramEncodeState {
     pub fn new() -> Self {
-        Self::default()
+        UnigramEncodeState {
+            matches: Vec::new(),
+            touched: Vec::new(),
+            nodes: Vec::new(),
+            cur_epoch: 0,
+            spans: Vec::new(),
+        }
+    }
+
+    /// Size the node array for `size` text bytes and open a fresh
+    /// generation: no writes to the untouched entries is the point.
+    fn begin(&mut self, size: usize) {
+        if self.nodes.len() < size + 1 {
+            self.nodes.resize(
+                size + 1,
+                DpNode {
+                    score: 0.0,
+                    from: 0,
+                    id: 0,
+                    epoch: 0,
+                },
+            );
+        }
+        self.cur_epoch = self.cur_epoch.wrapping_add(1);
+        if self.cur_epoch == 0 {
+            // Generation wrap (2^32 encodes on one state): rebase everything.
+            for n in &mut self.nodes {
+                n.epoch = 0;
+            }
+            self.cur_epoch = 1;
+        }
+        self.spans.clear();
+    }
+
+    /// The node's best-path score if written this generation, else the HF
+    /// default 0.0.
+    #[inline(always)]
+    fn score_of(&self, pos: usize) -> f64 {
+        let n = &self.nodes[pos];
+        if n.epoch == self.cur_epoch { n.score } else { 0.0 }
+    }
+
+    /// HF's `starts_at.is_none() || candidate > best` node update.
+    #[inline(always)]
+    fn update(&mut self, pos: usize, score: f64, from: usize, id: u32) {
+        let n = &mut self.nodes[pos];
+        if n.epoch != self.cur_epoch || score > n.score {
+            n.epoch = self.cur_epoch;
+            n.score = score;
+            n.from = from as u32;
+            n.id = id;
+        }
+    }
+
+    /// Whether the node was written this generation (backtracking guard).
+    #[inline(always)]
+    fn written(&self, pos: usize) -> bool {
+        self.nodes[pos].epoch == self.cur_epoch
     }
 }
 

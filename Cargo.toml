@@ -31,6 +31,10 @@ sonic-rs = "0.5.8"
 serde_json = "1"
 memchr = "2.8.0"
 aho-corasick = "1.1"
+# Double-array Aho-Corasick for the Unigram piece matcher: its overlapping
+# scan is much faster than aho-corasick's contiguous NFA here (profiling:
+# the NFA scan was ~half of Unigram encode time).
+daachorse = "5"
 serde = { version = "1.0.228", features = ["derive"] }
 flate2 = "1.1"
 zstd = "0.13"
