@@ -1053,6 +1053,178 @@ pub(crate) fn sp_encode_files_docs_serial(
     (ids, lens)
 }
 
+// ---------------------------------------------------------------------------
+// Unigram batch encoding
+// ---------------------------------------------------------------------------
+
+/// Append one document's token ids to `ids` and its row length to `lens`.
+/// Unlike the BPE paths encoding can fail here (a model without `unk_id`
+/// meeting text it cannot cover), hence the `Result`.
+pub(crate) fn unigram_encode_into(
+    encoder: &mut bpe::unigram::UnigramEncoder<'_>,
+    text: &str,
+    ids: &mut Vec<u32>,
+    lens: &mut Vec<i64>,
+) -> eyre::Result<()> {
+    let before = ids.len();
+    encoder.encode_raw_cb(text, &mut |tokens| {
+        ids.extend(tokens.iter().map(|&t| u32::from(t)))
+    })?;
+    lens.push((ids.len() - before) as i64);
+    Ok(())
+}
+
+/// Unigram analog of `sp_encode_docs_ragged`: whole-document groups of
+/// roughly the target bytes, one encoder per chunk. There are no
+/// proven-safe in-document split points for Viterbi segmentation
+/// (arbitrary pieces may cross any interior boundary), so a document never
+/// splits — even an oversized one.
+pub fn unigram_encode_docs_ragged(
+    tokenizer: &bpe::unigram::UnigramTokenizer,
+    texts: &[&str],
+) -> eyre::Result<(Vec<u32>, Vec<i64>)> {
+    let total: usize = texts.iter().map(|t| t.len()).sum();
+    let target = chunk_target_bytes(total);
+    let mut groups: Vec<Vec<&str>> = Vec::new();
+    let mut group: Vec<&str> = Vec::new();
+    let mut acc = 0usize;
+    for &text in texts {
+        group.push(text);
+        acc += text.len();
+        if acc >= target {
+            groups.push(std::mem::take(&mut group));
+            acc = 0;
+        }
+    }
+    if !group.is_empty() {
+        groups.push(group);
+    }
+    let outs = map_maybe_par(&groups, |group| {
+        let byte_len = group.iter().map(|t| t.len()).sum::<usize>();
+        let mut ids: Vec<u32> = Vec::with_capacity(byte_len / 4 + 16);
+        madvise_hugepage(ids.as_mut_ptr() as *mut u8, ids.capacity() * 4);
+        let mut encoder = tokenizer.encoder();
+        let mut lens: Vec<i64> = Vec::with_capacity(group.len());
+        for text in group {
+            unigram_encode_into(&mut encoder, text, &mut ids, &mut lens)?;
+        }
+        Ok(ChunkTokens {
+            ids,
+            lens,
+            continues: false,
+        })
+    });
+    let outs: eyre::Result<Vec<ChunkTokens>> = outs.into_iter().collect();
+    Ok(assemble_ragged(outs?))
+}
+
+/// Sequential `unigram_encode_docs_ragged`: one encoder over all documents,
+/// on the calling thread, never touching rayon. Token- and order-identical
+/// to the parallel path.
+pub(crate) fn unigram_encode_docs_ragged_serial(
+    tokenizer: &bpe::unigram::UnigramTokenizer,
+    texts: &[&str],
+) -> eyre::Result<(Vec<u32>, Vec<i64>)> {
+    let mut encoder = tokenizer.encoder();
+    let mut ids: Vec<u32> = Vec::new();
+    let mut lens: Vec<i64> = Vec::with_capacity(texts.len());
+    for &text in texts {
+        unigram_encode_into(&mut encoder, text, &mut ids, &mut lens)?;
+    }
+    Ok((ids, lens))
+}
+
+/// encode_files core for the Unigram backend. With no separator each file
+/// is one document; otherwise each file is cut into byte regions at
+/// document boundaries and each region's documents are encoded with a
+/// per-chunk encoder. Documents are assumed to be valid UTF-8.
+pub(crate) fn unigram_encode_files_docs(
+    tokenizer: &bpe::unigram::UnigramTokenizer,
+    files: &[&[u8]],
+    format: &DocFormat,
+) -> eyre::Result<(Vec<u32>, Vec<i64>)> {
+    if matches!(format, DocFormat::Text { separator: None }) {
+        // Whole-file documents (mirrors `sp_encode_files_docs`).
+        let texts: Vec<&str> = files
+            .iter()
+            // SAFETY: file contents are trusted valid UTF-8 (encode_files'
+            // documented contract, like the unchecked conversion below).
+            .map(|&bytes| unsafe { std::str::from_utf8_unchecked(bytes) })
+            .collect();
+        return unigram_encode_docs_ragged(tokenizer, &texts);
+    }
+    let total: usize = files.iter().map(|f| f.len()).sum();
+    let target = chunk_target_bytes(total);
+    let chunks: Vec<(usize, Range<usize>)> = files
+        .iter()
+        .enumerate()
+        .flat_map(|(i, &bytes)| {
+            chunk_ranges(bytes, format, target)
+                .into_iter()
+                .map(move |r| (i, r))
+        })
+        .collect();
+    let outs = map_maybe_par(&chunks, |(file, range)| {
+        let bytes = &files[*file][range.clone()];
+        let mut encoder = tokenizer.encoder();
+        let mut ids: Vec<u32> = Vec::new();
+        let mut lens: Vec<i64> = Vec::new();
+        let mut error: Option<eyre::Report> = None;
+        for_each_doc(bytes, format, |doc| {
+            let text = unsafe { std::str::from_utf8_unchecked(doc) };
+            if error.is_none()
+                && let Err(e) = unigram_encode_into(&mut encoder, text, &mut ids, &mut lens)
+            {
+                error = Some(e);
+            }
+        });
+        if let Some(e) = error {
+            return Err(e);
+        }
+        Ok(ChunkTokens {
+            ids,
+            lens,
+            continues: false,
+        })
+    });
+    let outs: eyre::Result<Vec<ChunkTokens>> = outs.into_iter().collect();
+    Ok(assemble_ragged(outs?))
+}
+
+/// Sequential `unigram_encode_files_docs`: one encoder over every file's
+/// documents in order, on the calling thread, never touching rayon.
+pub(crate) fn unigram_encode_files_docs_serial(
+    tokenizer: &bpe::unigram::UnigramTokenizer,
+    files: &[&[u8]],
+    format: &DocFormat,
+) -> eyre::Result<(Vec<u32>, Vec<i64>)> {
+    if matches!(format, DocFormat::Text { separator: None }) {
+        let texts: Vec<&str> = files
+            .iter()
+            .map(|&bytes| unsafe { std::str::from_utf8_unchecked(bytes) })
+            .collect();
+        return unigram_encode_docs_ragged_serial(tokenizer, &texts);
+    }
+    let mut encoder = tokenizer.encoder();
+    let mut ids: Vec<u32> = Vec::new();
+    let mut lens: Vec<i64> = Vec::new();
+    for &bytes in files {
+        let mut error: Option<eyre::Report> = None;
+        for_each_doc(bytes, format, |doc| {
+            let text = unsafe { std::str::from_utf8_unchecked(doc) };
+            if error.is_none()
+                && let Err(e) = unigram_encode_into(&mut encoder, text, &mut ids, &mut lens)
+            {
+                error = Some(e);
+            }
+        });
+        if let Some(e) = error {
+            return Err(e);
+        }
+    }
+    Ok((ids, lens))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

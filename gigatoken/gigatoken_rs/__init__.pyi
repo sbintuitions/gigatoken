@@ -235,11 +235,77 @@ class SentencePieceTokenizer:
         pairs in merge-priority order."""
     def __repr__(self) -> str: ...
 
+class UnigramTokenizer:
+    """Unigram (score-based Viterbi) backend, for tokenizer.json files whose
+    model type is Unigram (e.g. sarashina's LlamaTokenizer upload)."""
+
+    @staticmethod
+    def from_hf(path: str | Path) -> "UnigramTokenizer": ...
+    def encode(self, input: str | bytes) -> npt.NDArray[np.uint32]: ...
+    def encode_batch(
+        self,
+        inputs: list[str] | list[bytes] | BytesSource | ak.Array,
+        *,
+        parallel: bool = True,
+    ) -> ak.Array:
+        """parallel=False encodes on the calling thread (identical output),
+        never touching the process-global thread pool — for multiprocessing
+        workers; gigatoken.Tokenizer passes it automatically."""
+    def encode_batch_padded(
+        self,
+        inputs: list[str] | list[bytes] | BytesSource | ak.Array,
+        options: PadTruncate,
+        *,
+        parallel: bool = True,
+    ) -> tuple[npt.NDArray[np.uint32], npt.NDArray[np.int64]]:
+        """encode_batch as one padded (rows x width) matrix plus each row's
+        real (unpadded) length; prefer the keyword-argument wrapper
+        gigatoken.Tokenizer.encode_batch_padded."""
+    def encode_batch_list(
+        self,
+        inputs: list[str] | list[bytes] | BytesSource | ak.Array,
+        *,
+        parallel: bool = True,
+    ) -> list[list[int]]:
+        """encode_batch returned as plain Python lists assembled in Rust;
+        same inputs and `parallel` keyword as encode_batch."""
+    def _encode_batch_list_compat(
+        self,
+        inputs: list[str] | list[bytes] | ak.Array,
+        options: _WrapTruncate,
+        *,
+        parallel: bool = True,
+    ) -> list[list[int]]:
+        """Non-public entrypoint for the compat wrappers: encode_batch_list
+        with row assembly options (see _WrapTruncate)."""
+    def encode_files(
+        self,
+        source: FileSource | str | Path | PathLike[str] | list[str | Path | PathLike[str]],
+        *,
+        parallel: bool = True,
+    ) -> ak.Array: ...
+    def decode(self, tokens: list[int] | npt.NDArray[np.integer] | ak.Array) -> bytes:
+        """Integer numpy arrays are borrowed (uint32) or converted in one
+        pass (other dtypes); sequences are extracted per element."""
+    @property
+    def vocab_size(self) -> int:
+        """Size of the vocabulary: one greater than the largest token ID,
+        including added tokens."""
+    @property
+    def vocab(self) -> dict[int, bytes]:
+        """The vocabulary as a freshly built dict mapping token ID to token
+        bytes, in ID order, including added tokens."""
+    @property
+    def merges(self) -> list[tuple[bytes, bytes]]:
+        """Unigram has no merge rules; always an empty list."""
+    def __repr__(self) -> str: ...
+
 def load_hf_json(
     data: str | bytes,
-) -> BPETokenizer | SentencePieceTokenizer:
+) -> BPETokenizer | SentencePieceTokenizer | UnigramTokenizer:
     """Load a tokenizer from in-memory tokenizer.json contents; the model's
-    byte_fallback flag selects SentencePieceTokenizer vs BPETokenizer."""
+    type selects the backend (UnigramTokenizer for Unigram models, otherwise
+    the byte_fallback flag selects SentencePieceTokenizer vs BPETokenizer)."""
 
 def hub_file(
     repo_id: str,

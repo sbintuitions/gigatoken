@@ -227,6 +227,85 @@ pub struct AddedTokenSpec {
     pub rstrip: bool,
 }
 
+/// [`SentencePieceBPE::apply_norm_ops`] bodies as a free function, shared
+/// with the Unigram backend ([`crate::bpe::unigram`]): apply the
+/// tokenizer.json normalizer sequence (only) to one text chunk, in order.
+pub(crate) fn apply_norm_ops<'a>(ops: &[NormOp], input: &'a str) -> Cow<'a, str> {
+    let mut s: Cow<'a, str> = Cow::Borrowed(input);
+    for op in ops {
+        match op {
+            NormOp::Prepend(prefix) => {
+                if !s.is_empty() {
+                    let mut out = String::with_capacity(prefix.len() + s.len());
+                    out.push_str(prefix);
+                    out.push_str(&s);
+                    s = Cow::Owned(out);
+                }
+            }
+            NormOp::Replace { pattern, content } => {
+                if s.contains(pattern.as_str()) {
+                    let replaced = s.replace(pattern.as_str(), content);
+                    s = Cow::Owned(replaced);
+                }
+            }
+            NormOp::CollapseSpaces { content } => {
+                if s.contains("  ") {
+                    s = Cow::Owned(collapse_space_runs(&s, content));
+                }
+            }
+            NormOp::Strip { left, right } => {
+                let trimmed = match (left, right) {
+                    (true, true) => s.trim(),
+                    (true, false) => s.trim_start(),
+                    (false, true) => s.trim_end(),
+                    (false, false) => &s,
+                };
+                if trimmed.len() != s.len() {
+                    s = Cow::Owned(trimmed.to_string());
+                }
+            }
+            NormOp::Precompiled(charsmap) => {
+                let mut out = String::with_capacity(s.len() + 16);
+                charsmap.normalize_into(&s, &mut out);
+                s = Cow::Owned(out);
+            }
+        }
+    }
+    s
+}
+
+/// [`SentencePieceBPE::apply_metaspace`] bodies as a free function, shared
+/// with the Unigram backend: the Metaspace pre-tokenizer's space
+/// replacement and ▁ prepend.
+pub(crate) fn apply_metaspace<'a>(
+    metaspace: &Option<Metaspace>,
+    input: Cow<'a, str>,
+    first_chunk: bool,
+) -> Cow<'a, str> {
+    let mut s = input;
+    if let Some(ms) = metaspace {
+        if s.contains(' ') {
+            let replaced: String = s
+                .chars()
+                .map(|c| if c == ' ' { SENTENCEPIECE_SPACE } else { c })
+                .collect();
+            s = Cow::Owned(replaced);
+        }
+        let prepend = match ms.prepend {
+            PrependScheme::Always => true,
+            PrependScheme::First => first_chunk,
+            PrependScheme::Never => false,
+        };
+        if prepend && !s.is_empty() && !s.starts_with(SENTENCEPIECE_SPACE) {
+            let mut out = String::with_capacity(SENTENCEPIECE_SPACE_STR.len() + s.len());
+            out.push(SENTENCEPIECE_SPACE);
+            out.push_str(&s);
+            s = Cow::Owned(out);
+        }
+    }
+    s
+}
+
 /// A tokenizer that mirrors SentencePiece BPE with `byte_fallback`.
 ///
 /// This struct holds the immutable model data (vocab, merges, added tokens,
@@ -324,47 +403,7 @@ impl SentencePieceBPE {
 
     /// The tokenizer.json normalizer sequence only (no Metaspace step).
     pub(crate) fn apply_norm_ops<'a>(&self, input: &'a str) -> Cow<'a, str> {
-        let mut s: Cow<'a, str> = Cow::Borrowed(input);
-        for op in &self.norm_ops {
-            match op {
-                NormOp::Prepend(prefix) => {
-                    if !s.is_empty() {
-                        let mut out = String::with_capacity(prefix.len() + s.len());
-                        out.push_str(prefix);
-                        out.push_str(&s);
-                        s = Cow::Owned(out);
-                    }
-                }
-                NormOp::Replace { pattern, content } => {
-                    if s.contains(pattern.as_str()) {
-                        let replaced = s.replace(pattern.as_str(), content);
-                        s = Cow::Owned(replaced);
-                    }
-                }
-                NormOp::CollapseSpaces { content } => {
-                    if s.contains("  ") {
-                        s = Cow::Owned(collapse_space_runs(&s, content));
-                    }
-                }
-                NormOp::Strip { left, right } => {
-                    let trimmed = match (left, right) {
-                        (true, true) => s.trim(),
-                        (true, false) => s.trim_start(),
-                        (false, true) => s.trim_end(),
-                        (false, false) => &s,
-                    };
-                    if trimmed.len() != s.len() {
-                        s = Cow::Owned(trimmed.to_string());
-                    }
-                }
-                NormOp::Precompiled(charsmap) => {
-                    let mut out = String::with_capacity(s.len() + 16);
-                    charsmap.normalize_into(&s, &mut out);
-                    s = Cow::Owned(out);
-                }
-            }
-        }
-        s
+        apply_norm_ops(&self.norm_ops, input)
     }
 
     /// The Metaspace pre-tokenizer's space replacement and ▁ prepend.
@@ -373,28 +412,7 @@ impl SentencePieceBPE {
         input: Cow<'a, str>,
         first_chunk: bool,
     ) -> Cow<'a, str> {
-        let mut s = input;
-        if let Some(ms) = &self.metaspace {
-            if s.contains(' ') {
-                let replaced: String = s
-                    .chars()
-                    .map(|c| if c == ' ' { SENTENCEPIECE_SPACE } else { c })
-                    .collect();
-                s = Cow::Owned(replaced);
-            }
-            let prepend = match ms.prepend {
-                PrependScheme::Always => true,
-                PrependScheme::First => first_chunk,
-                PrependScheme::Never => false,
-            };
-            if prepend && !s.is_empty() && !s.starts_with(SENTENCEPIECE_SPACE) {
-                let mut out = String::with_capacity(SENTENCEPIECE_SPACE_STR.len() + s.len());
-                out.push(SENTENCEPIECE_SPACE);
-                out.push_str(&s);
-                s = Cow::Owned(out);
-            }
-        }
-        s
+        apply_metaspace(&self.metaspace, input, first_chunk)
     }
 
     /// Whether encoding puts a ▁ in front of ordinary text — decode then

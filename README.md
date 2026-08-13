@@ -266,7 +266,7 @@ If you use Gigatoken in your research, please cite it as:
 * Python iteration is handled in Rust, but uses ABI3, which is slower than using internal version-specific CPython APIs. In the future I intend to specialize for each Python version to cut this overhead. Early experiments show a 2x speed improvement for overhead-bound cases.
 * File sinks are not yet implemented in the Gigatoken API.
 * WordPiece is not yet supported.
-* SentencePiece-based tokenization is not nearly as optimized as the more common BPE tokenizers. This is low priority for now since mostly Google models/BERT style models use SentencePiece.
+* SentencePiece-based tokenization (BPE and Unigram model types) is not nearly as optimized as the more common BPE tokenizers. This is low priority for now since mostly Google models/BERT style models and LlamaTokenizer-style Unigram uploads (e.g. sarashina) use SentencePiece.
 * Windows has not been tested much, so for now prefer using WSL.
 * CJK-heavy data is much slower to tokenize. Most pretokenizers make caching a challenge in this setting. There is an ongoing effort to improve this.
 

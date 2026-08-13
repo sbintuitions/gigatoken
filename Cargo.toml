@@ -24,6 +24,11 @@ base64 = "0.22"
 icu = { version = "2.2", features = ["compiled_data", "datagen"] }
 eyre = "0.6.12"
 sonic-rs = "0.5.8"
+# Used ONLY for parsing Unigram tokenizer.json model scores: tokenizers
+# itself parses them with serde_json, whose float parser disagrees with the
+# correctly-rounded parsers (std/sonic-rs) on some literals by 1 ulp — and
+# Viterbi ties flip on that ulp. Bit-parity with HF demands the same parser.
+serde_json = "1"
 memchr = "2.8.0"
 aho-corasick = "1.1"
 serde = { version = "1.0.228", features = ["derive"] }

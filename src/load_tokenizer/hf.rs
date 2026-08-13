@@ -1,8 +1,10 @@
 //! Load HuggingFace tokenizer.json files.
 //!
-//! Supports two styles:
+//! Supports:
 //! - SentencePiece BPE with `byte_fallback=true` (e.g. Llama) → [`load_hf_sentencepiece`]
 //! - ByteLevel BPE without byte_fallback (e.g. GPT-2) → [`load_hf_bpe`]
+//! - Unigram (e.g. sarashina's LlamaTokenizer upload) → dispatched by
+//!   [`load_hf_slice`] to the Unigram backend.
 
 // The tokenizer variants differ greatly in size
 #![allow(clippy::large_enum_variant)]
@@ -194,18 +196,56 @@ fn extend_vocab_with_added_tokens(vocab: &mut Vec<Arc<[u8]>>, added_tokens: &[Ad
 // ---------------------------------------------------------------------------
 
 /// A tokenizer loaded from HuggingFace `tokenizer.json` data: the model's
-/// `byte_fallback` flag decides which of the two supported styles applies.
+/// type (and, for BPE, its `byte_fallback` flag) decides which backend
+/// applies.
 pub enum HfTokenizer {
     Bpe(bpe::tiktoken::Tokenizer),
     SentencePiece(SentencePieceBPE),
+    Unigram(bpe::unigram::UnigramTokenizer),
 }
 
-/// Probes `model.type` alone, so an unsupported model family (WordPiece,
-/// Unigram, ...) is refused by name BEFORE the full BPE-shaped schema is
-/// applied —
-/// those files are valid JSON with a different `model.vocab`/`merges`
-/// shape, and the full parse would report a misleading deserializer error
-/// ("missing field `merges`", "invalid type: sequence, expected a map").
+/// The model family a tokenizer.json belongs to, probed from `model.type`
+/// alone — an unsupported family (WordPiece, ...) is refused by name BEFORE
+/// a full schema parse is applied, since those files are valid JSON with a
+/// different `model.vocab`/`merges` shape and the full parse would report a
+/// misleading deserializer error ("missing field `merges`", "invalid type:
+/// sequence, expected a map").
+enum ModelFamily {
+    /// `model.type: "BPE"`, or an untyped pre-0.9 file without family
+    /// markers.
+    Bpe,
+    /// `model.type: "Unigram"`, or an untyped file with the Unigram-only
+    /// `unk_id` marker (pre-0.9 files such as t5-small).
+    Unigram,
+    /// Anything else, named for the refusal message.
+    Unsupported(String),
+}
+
+/// Probes `model.type` alone; see [`ModelFamily`]. Untyped legacy files
+/// (pre-0.9 `tokenizers` omitted `model.type`) are classified by family
+/// markers: `unk_id` only exists on Unigram models (e.g. t5-small,
+/// xlm-roberta) and `max_input_chars_per_word` only on WordPiece (e.g.
+/// bert-base-uncased). `continuing_subword_prefix` would NOT work for
+/// WordPiece detection: BPE serializes it too (the original gpt2 upload
+/// has `"continuing_subword_prefix": ""`).
+fn probe_model_family(data: &[u8]) -> ModelFamily {
+    let Ok(ModelTypeProbe { model: Some(m) }) = sonic_rs::from_slice::<ModelTypeProbe>(data)
+    else {
+        // Not even the probe schema matched; let the full parse report it.
+        return ModelFamily::Bpe;
+    };
+    match m.model_type.as_deref() {
+        Some("BPE") => ModelFamily::Bpe,
+        Some("Unigram") => ModelFamily::Unigram,
+        Some(other) => ModelFamily::Unsupported(other.to_string()),
+        None if m.unk_id.is_some() => ModelFamily::Unigram,
+        None if m.max_input_chars_per_word.is_some() => {
+            ModelFamily::Unsupported("WordPiece (untyped legacy file)".to_string())
+        }
+        None => ModelFamily::Bpe, // untyped BPE (pre-0.9 GPT-2-style files)
+    }
+}
+
 #[derive(Deserialize)]
 struct ModelTypeProbe {
     #[serde(default)]
@@ -216,33 +256,18 @@ struct ModelTypeProbe {
 struct ModelTypeOnly {
     #[serde(rename = "type")]
     model_type: Option<String>,
-    /// Family markers for untyped legacy files (pre-0.9 `tokenizers`
-    /// omitted `model.type`): `unk_id` only exists on Unigram models
-    /// (e.g. t5-small, xlm-roberta) and `max_input_chars_per_word` only on
-    /// WordPiece (e.g. bert-base-uncased). `continuing_subword_prefix`
-    /// would NOT work for WordPiece detection: BPE serializes it too (the
-    /// original gpt2 upload has `"continuing_subword_prefix": ""`).
+    /// Family markers; see [`probe_model_family`].
     unk_id: Option<u64>,
     max_input_chars_per_word: Option<u64>,
 }
 
 fn parse_tokenizer_json(data: &[u8]) -> Result<TokenizerJson> {
-    if let Ok(ModelTypeProbe { model: Some(m) }) = sonic_rs::from_slice::<ModelTypeProbe>(data) {
-        let family = match m.model_type.as_deref() {
-            Some("BPE") => None,
-            Some(other) => Some(other.to_string()),
-            None if m.unk_id.is_some() => Some("Unigram (untyped legacy file)".to_string()),
-            None if m.max_input_chars_per_word.is_some() => {
-                Some("WordPiece (untyped legacy file)".to_string())
-            }
-            None => None, // untyped BPE (pre-0.9 GPT-2-style files)
-        };
-        if let Some(family) = family {
-            return Err(eyre::eyre!(
-                "Unsupported model type \"{family}\": gigatoken supports BPE tokenizers \
-                 (byte-level, or SentencePiece-style with byte_fallback)"
-            ));
-        }
+    if let ModelFamily::Unsupported(family) = probe_model_family(data) {
+        return Err(eyre::eyre!(
+            "Unsupported model type \"{family}\": gigatoken supports BPE tokenizers \
+             (byte-level, or SentencePiece-style with byte_fallback) and Unigram \
+             tokenizers"
+        ));
     }
     // Inline the deserializer's own message (offending field, position,
     // snippet): the first line is often all that surfaces in test summaries
@@ -257,9 +282,20 @@ fn read_tokenizer_json(path: impl AsRef<Path>) -> Result<TokenizerJson> {
     parse_tokenizer_json(&data).with_context(|| format!("Failed to parse {}", path.display()))
 }
 
-/// Load a tokenizer from in-memory `tokenizer.json` contents, choosing the
-/// SentencePiece or ByteLevel BPE style from the model's `byte_fallback` flag.
+/// Load a tokenizer from in-memory `tokenizer.json` contents, dispatching
+/// on the model family: Unigram, SentencePiece-style BPE (with
+/// `byte_fallback`), or byte-level BPE otherwise.
 pub fn load_hf_slice(data: &[u8]) -> Result<HfTokenizer> {
+    if matches!(probe_model_family(data), ModelFamily::Unigram) {
+        // serde_json, deliberately, NOT sonic_rs: its float parser matches
+        // the one `tokenizers` loads with, and Unigram Viterbi ties are
+        // decided by score ulps (see Cargo.toml's serde_json comment). The
+        // full-schema parse after probe is cheap enough here that sonic's
+        // speedup doesn't matter.
+        let tj: UnigramTokenizerJson = serde_json::from_slice(data)
+            .map_err(|e| eyre::eyre!("Failed to parse tokenizer JSON: {e}"))?;
+        return Ok(HfTokenizer::Unigram(build_unigram(&tj)?));
+    }
     let tj = parse_tokenizer_json(data)?;
     if tj.model.byte_fallback {
         Ok(HfTokenizer::SentencePiece(build_sentencepiece(&tj)?))
@@ -268,12 +304,109 @@ pub fn load_hf_slice(data: &[u8]) -> Result<HfTokenizer> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Unigram loader
+// ---------------------------------------------------------------------------
+
+/// The `model` of a Unigram tokenizer.json: unlike BPE, `vocab` is a
+/// `[piece, score]` list (piece order == token ids).
+#[derive(Deserialize)]
+struct UnigramModelJson {
+    #[serde(default)]
+    unk_id: Option<u32>,
+    vocab: Vec<(String, f64)>,
+    #[serde(default)]
+    byte_fallback: bool,
+}
+
+#[derive(Deserialize)]
+struct UnigramTokenizerJson {
+    model: UnigramModelJson,
+    #[serde(default)]
+    added_tokens: Vec<AddedToken>,
+    #[serde(default)]
+    pre_tokenizer: Option<PreTokenizerJson>,
+    #[serde(default)]
+    normalizer: Option<NormalizerJson>,
+}
+
+/// Build a [`bpe::unigram::UnigramTokenizer`] preserving the HF token ids
+/// (vocab position == id, as in the json). The normalizer, Metaspace
+/// pre-tokenizer, and added-token handling are the SentencePiece loader's.
+fn build_unigram(tj: &UnigramTokenizerJson) -> Result<bpe::unigram::UnigramTokenizer> {
+    let pieces: Vec<Box<str>> = tj.model.vocab.iter().map(|(p, _)| p.as_str().into()).collect();
+    let scores: Vec<f64> = tj.model.vocab.iter().map(|(_, s)| *s).collect();
+
+    let mut norm_ops = Vec::new();
+    if let Some(n) = &tj.normalizer {
+        parse_sp_normalizer(n, &mut norm_ops)?;
+    }
+    let metaspace = parse_sp_metaspace(&tj.pre_tokenizer, &norm_ops)?;
+
+    // All added tokens (special and non-special) are matched atomically by
+    // HF's AddedVocabulary; mirror that. `normalized: false` tokens match in
+    // the raw input, `normalized: true` ones match against normalizer output
+    // with their content normalized the same way.
+    let mut added_tokens = Vec::new();
+    let mut norm_added_tokens = Vec::new();
+    for t in &tj.added_tokens {
+        let spec = AddedTokenSpec {
+            content: t.content.clone(),
+            id: TokenId::from(t.id),
+            lstrip: t.lstrip,
+            rstrip: t.rstrip,
+        };
+        if t.normalized {
+            norm_added_tokens.push(spec);
+        } else {
+            added_tokens.push(spec);
+        }
+    }
+    let norm_added_tokens: Vec<AddedTokenSpec> = norm_added_tokens
+        .into_iter()
+        .map(|mut spec| {
+            spec.content =
+                crate::bpe::sentencepiece::apply_norm_ops(&norm_ops, &spec.content).into_owned();
+            spec
+        })
+        .collect();
+
+    let mut model = bpe::unigram::UnigramTokenizer::build(
+        pieces,
+        scores,
+        tj.model.unk_id.map(TokenId::from),
+        tj.model.byte_fallback,
+        added_tokens,
+        norm_added_tokens,
+        norm_ops,
+        metaspace,
+    )?;
+
+    // Added tokens may live outside model.vocab; extend the decode/vocab
+    // view so their ids decode to the literal content.
+    for t in &tj.added_tokens {
+        model.add_extra_vocab(t.id, &t.content);
+    }
+    Ok(model)
+}
+
 /// Load a HuggingFace `tokenizer.json` that uses SentencePiece-style BPE with
 /// byte fallback (e.g. Llama 2 / TinyLlama).
 ///
 /// Returns a [`SentencePieceBPE`] that preserves the original HF token IDs.
 pub fn load_hf_sentencepiece(path: impl AsRef<Path>) -> Result<SentencePieceBPE> {
     build_sentencepiece(&read_tokenizer_json(path)?)
+}
+
+/// Load a HuggingFace `tokenizer.json` that uses the Unigram model
+/// (e.g. sarashina's LlamaTokenizer upload), preserving the HF token IDs.
+pub fn load_hf_unigram(path: impl AsRef<Path>) -> Result<bpe::unigram::UnigramTokenizer> {
+    let path = path.as_ref();
+    let data = std::fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
+    match load_hf_slice(&data).with_context(|| format!("Failed to parse {}", path.display()))? {
+        HfTokenizer::Unigram(t) => Ok(t),
+        _ => Err(eyre::eyre!("{} is not a Unigram tokenizer", path.display())),
+    }
 }
 
 fn build_sentencepiece(tj: &TokenizerJson) -> Result<SentencePieceBPE> {
@@ -811,24 +944,19 @@ mod tests {
     }
 
     /// Unsupported model families must be refused by name, not with the
-    /// deserializer's shape error for the BPE schema (WordPiece has no
-    /// `merges`; Unigram's vocab is a `[piece, score]` list, not a map).
+    /// deserializer's shape error for the BPE schema (WordPiece's vocab is
+    /// a map without `merges`; Unigram's is a `[piece, score]` list).
     #[test]
     fn test_unsupported_model_type_named_in_error() {
         let wordpiece = br#"{"model": {"type": "WordPiece", "unk_token": "[UNK]",
             "vocab": {"[UNK]": 0, "hello": 1}}}"#;
-        let unigram = br#"{"model": {"type": "Unigram", "unk_id": 0,
-            "vocab": [["<unk>", 0.0], ["hello", -3.1]]}}"#;
         // Pre-0.9 tokenizers files omit model.type; the family is inferred
-        // from its marker fields (t5-small / bert-base-uncased shapes).
-        let untyped_unigram = br#"{"model": {"unk_id": 0, "vocab": [["<unk>", 0.0]]}}"#;
+        // from its marker fields (bert-base-uncased's shape).
         let untyped_wordpiece: &[u8] = b"{\"model\": {\"unk_token\": \"[UNK]\",
             \"continuing_subword_prefix\": \"##\", \"max_input_chars_per_word\": 100,
             \"vocab\": {\"[UNK]\": 0}}}";
         for (json, name) in [
             (&wordpiece[..], "WordPiece"),
-            (&unigram[..], "Unigram"),
-            (&untyped_unigram[..], "Unigram (untyped legacy file)"),
             (&untyped_wordpiece[..], "WordPiece (untyped legacy file)"),
         ] {
             let err = match parse_tokenizer_json(json) {
@@ -841,6 +969,30 @@ mod tests {
             );
             assert!(!err.contains("missing field"), "shape error leaked: {err}");
         }
+    }
+
+    /// Unigram files — typed and untyped-legacy (t5-small shape) alike —
+    /// load as the Unigram backend: vocab is a `[piece, score]` list, ids
+    /// by position.
+    #[test]
+    fn test_load_unigram_json() {
+        let typed = br#"{"model": {"type": "Unigram", "unk_id": 0,
+            "vocab": [["<unk>", 0.0], ["a", -0.3], ["b", -0.4], ["ab", -0.2]]}}"#;
+        let untyped = br#"{"model": {"unk_id": 0,
+            "vocab": [["<unk>", 0.0], ["a", -0.3], ["b", -0.4], ["ab", -0.2]]}}"#;
+        for json in [(&typed[..]), (&untyped[..])] {
+            let HfTokenizer::Unigram(t) = load_hf_slice(json).unwrap() else {
+                panic!("expected a Unigram tokenizer");
+            };
+            let ids: Vec<u32> = t.encode_raw("ab").unwrap().into_iter().map(u32::from).collect();
+            assert_eq!(ids, [3]);
+            let ids: Vec<u32> = t.encode_raw("ab?").unwrap().into_iter().map(u32::from).collect();
+            assert_eq!(ids, [3, 0]); // "?" is unknown, byte_fallback unset → unk
+        }
+        // Non-Unigram markers still refuse by name.
+        let wordpiece = br#"{"model": {"unk_token": "[UNK]", "max_input_chars_per_word": 100,
+            "vocab": {"[UNK]": 0}}}"#;
+        assert!(load_hf_slice(&wordpiece[..]).is_err());
     }
 
     #[test]

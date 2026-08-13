@@ -223,9 +223,14 @@ impl BPETokenizer {
     ) -> PyResult<Bound<'py, PyAny>> {
         encode_files_ragged(py, &source, parallel, |files, format| {
             if parallel {
-                encode_files_docs(&self.workers, &self.tokenizer, files, format)
+                Ok(encode_files_docs(&self.workers, &self.tokenizer, files, format))
             } else {
-                encode_files_docs_serial(&self.workers, &self.tokenizer, files, format)
+                Ok(encode_files_docs_serial(
+                    &self.workers,
+                    &self.tokenizer,
+                    files,
+                    format,
+                ))
             }
         })
     }
@@ -447,9 +452,9 @@ impl SentencePieceTokenizer {
     ) -> PyResult<Bound<'py, PyAny>> {
         encode_files_ragged(py, &source, parallel, |files, format| {
             if parallel {
-                sp_encode_files_docs(&self.tokenizer, files, format)
+                Ok(sp_encode_files_docs(&self.tokenizer, files, format))
             } else {
-                sp_encode_files_docs_serial(&self.tokenizer, files, format)
+                Ok(sp_encode_files_docs_serial(&self.tokenizer, files, format))
             }
         })
     }
@@ -504,10 +509,214 @@ impl SentencePieceTokenizer {
     }
 }
 
+#[pyclass]
+struct UnigramTokenizer {
+    tokenizer: bpe::UnigramTokenizer,
+    /// Scratch for single-document `encode` (batch paths use per-chunk
+    /// encoders instead).
+    state: bpe::unigram::UnigramEncodeState,
+}
+
+impl UnigramTokenizer {
+    /// See `batch::unigram_encode_docs_ragged` (`_serial` when `parallel`
+    /// is false). Regions are trusted to be valid UTF-8 per the documented
+    /// contract — never validated, matching the other backends — which is
+    /// what makes the unchecked str conversions here sound. Call with the
+    /// GIL released.
+    fn encode_regions_ragged(
+        &self,
+        regions: &[&[u8]],
+        format: &DocFormat,
+        parallel: bool,
+    ) -> PyResult<(Vec<u32>, Vec<i64>)> {
+        debug_assert!(regions.iter().all(|d| std::str::from_utf8(d).is_ok()));
+        Ok(match format {
+            DocFormat::Text { separator: None } => {
+                // SAFETY: valid UTF-8 by the documented input contract.
+                let texts: Vec<&str> = regions
+                    .iter()
+                    .map(|d| unsafe { std::str::from_utf8_unchecked(d) })
+                    .collect();
+                if parallel {
+                    batch::unigram_encode_docs_ragged(&self.tokenizer, &texts)?
+                } else {
+                    batch::unigram_encode_docs_ragged_serial(&self.tokenizer, &texts)?
+                }
+            }
+            format => {
+                // A separator match inside valid UTF-8 lands on char
+                // boundaries only when the separator is itself valid UTF-8
+                // (its first byte is a lead byte, and a complete match ends
+                // a complete character) — an arbitrary byte separator could
+                // cut a document mid-character and break the unchecked
+                // conversion inside unigram_encode_files_docs. This one
+                // constant-time argument check stays even though document
+                // bytes are trusted.
+                if let DocFormat::Text { separator: Some(sep) } = format
+                    && std::str::from_utf8(sep).is_err()
+                {
+                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                        "the Unigram backend requires a separator that is valid UTF-8",
+                    ));
+                }
+                if parallel {
+                    batch::unigram_encode_files_docs(&self.tokenizer, regions, format)?
+                } else {
+                    batch::unigram_encode_files_docs_serial(&self.tokenizer, regions, format)?
+                }
+            }
+        })
+    }
+}
+
+#[pymethods]
+impl UnigramTokenizer {
+    #[staticmethod]
+    fn from_hf(path: PathBuf) -> PyResult<Self> {
+        Ok(Self {
+            tokenizer: load_tokenizer::hf::load_hf_unigram(&path)?,
+            state: bpe::unigram::UnigramEncodeState::new(),
+        })
+    }
+
+    /// Encode a single document (str or UTF-8 bytes).
+    fn encode<'py>(
+        &mut self,
+        py: Python<'py>,
+        input: Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<u32>>> {
+        let input = extract_doc(&input)?;
+        let text: &str = match &input {
+            EncodeInput::Text(s) => s,
+            EncodeInput::Bytes(b) => {
+                debug_assert!(std::str::from_utf8(b).is_ok());
+                // SAFETY: valid UTF-8 by the documented input contract
+                // (trusted unchecked, like the batch and file paths).
+                unsafe { std::str::from_utf8_unchecked(b) }
+            }
+        };
+        let mut ids: Vec<u32> = Vec::new();
+        self.tokenizer
+            .encode_raw_cb(&mut self.state, text, &mut |tokens| {
+                ids.extend(tokens.iter().map(|&t| u32::from(t)))
+            })
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
+        Ok(ids.into_pyarray(py))
+    }
+
+    /// Encode a batch of documents in parallel, releasing the GIL. Accepts
+    /// the same inputs, returns the same awkward.Array shape, and honors
+    /// the same `parallel` keyword as BPETokenizer.encode_batch. Documents
+    /// must be valid UTF-8 — trusted, never validated, like encode_files.
+    #[pyo3(signature = (inputs, *, parallel = true))]
+    fn encode_batch<'py>(
+        &self,
+        py: Python<'py>,
+        inputs: Bound<'py, PyAny>,
+        parallel: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        encode_batch_ragged(py, &inputs, |docs, format| {
+            self.encode_regions_ragged(docs, format, parallel)
+        })
+    }
+
+    /// See BPETokenizer.encode_batch_list: the same lists-built-in-Rust
+    /// batch encode, for the Unigram backend.
+    #[pyo3(signature = (inputs, *, parallel = true))]
+    fn encode_batch_list<'py>(
+        &self,
+        py: Python<'py>,
+        inputs: Bound<'py, PyAny>,
+        parallel: bool,
+    ) -> PyResult<Bound<'py, PyList>> {
+        encode_batch_pylist(py, &inputs, None, parallel, |docs, format| {
+            self.encode_regions_ragged(docs, format, parallel)
+        })
+    }
+
+    /// See BPETokenizer._encode_batch_list_compat: the same non-public
+    /// compat entrypoint (row assembly options via _WrapTruncate), for the
+    /// Unigram backend.
+    #[pyo3(signature = (inputs, options, *, parallel = true))]
+    fn _encode_batch_list_compat<'py>(
+        &self,
+        py: Python<'py>,
+        inputs: Bound<'py, PyAny>,
+        options: Py<bindings::bridge::WrapTruncate>,
+        parallel: bool,
+    ) -> PyResult<Bound<'py, PyList>> {
+        encode_batch_pylist(py, &inputs, Some(options.get()), parallel, |docs, format| {
+            self.encode_regions_ragged(docs, format, parallel)
+        })
+    }
+
+    /// See BPETokenizer.encode_batch_padded: the same padded-matrix batch
+    /// encode, for the Unigram backend.
+    #[pyo3(signature = (inputs, options, *, parallel = true))]
+    fn encode_batch_padded<'py>(
+        &self,
+        py: Python<'py>,
+        inputs: Bound<'py, PyAny>,
+        options: padding::PadTruncate,
+        parallel: bool,
+    ) -> PyResult<padding::PaddedMatrix<'py>> {
+        padding::encode_batch_matrix(py, &inputs, options, parallel, |docs, format| {
+            self.encode_regions_ragged(docs, format, parallel)
+        })
+    }
+
+    /// Encode all documents from files in parallel. Accepts the same
+    /// sources, applies the same chunking policy, and honors the same
+    /// `parallel` keyword as BPETokenizer.encode_files, and likewise
+    /// returns an awkward.Array with one row of token ids per document.
+    #[pyo3(signature = (source, *, parallel = true))]
+    fn encode_files<'py>(
+        &self,
+        py: Python<'py>,
+        source: Bound<'py, PyAny>,
+        parallel: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        encode_files_ragged(py, &source, parallel, |files, format| {
+            self.encode_regions_ragged(files, format, parallel)
+        })
+    }
+
+    /// Size of the vocabulary: one greater than the largest token ID,
+    /// including added tokens.
+    #[getter]
+    fn vocab_size(&self) -> usize {
+        self.tokenizer.vocab_size()
+    }
+
+    /// The vocabulary as a freshly built dict mapping token ID to token
+    /// bytes, in ID order, including added tokens.
+    #[getter]
+    fn vocab<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        vocab_to_pydict(py, self.tokenizer.vocab_entries())
+    }
+
+    /// Unigram has no merge rules; always an empty list.
+    #[getter]
+    fn merges<'py>(&self, _py: Python<'py>) -> Vec<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
+        Vec::new()
+    }
+
+    /// Decode token IDs to bytes (the json decoder chain these models
+    /// ship: Replace ▁→" ", ByteFallback, Fuse).
+    fn decode(&self, tokens: Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
+        let ids = extract_token_ids(&tokens)?;
+        Ok(self.tokenizer.decode(ids.as_slice()?))
+    }
+
+    fn __repr__(&self) -> PyResult<String> {
+        Ok(format!("{:?}", self.tokenizer))
+    }
+}
+
 /// Load a tokenizer from in-memory HuggingFace `tokenizer.json` contents
-/// (str or bytes). Returns a SentencePieceTokenizer when the model uses
-/// byte_fallback, a BPETokenizer otherwise — the same split as the two
-/// classes' from_hf constructors.
+/// (str or bytes). Returns a UnigramTokenizer when the model type is
+/// Unigram, a SentencePieceTokenizer when it uses byte_fallback, a
+/// BPETokenizer otherwise.
 #[pyfunction]
 fn load_hf_json(py: Python<'_>, data: Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
     let backed_str;
@@ -536,6 +745,14 @@ fn load_hf_json(py: Python<'_>, data: Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         load_tokenizer::hf::HfTokenizer::SentencePiece(tokenizer) => {
             Ok(Py::new(py, SentencePieceTokenizer::with_model(tokenizer))?.into_any())
         }
+        load_tokenizer::hf::HfTokenizer::Unigram(tokenizer) => Ok(Py::new(
+            py,
+            UnigramTokenizer {
+                tokenizer,
+                state: bpe::unigram::UnigramEncodeState::new(),
+            },
+        )?
+        .into_any()),
     }
 }
 
@@ -558,6 +775,7 @@ fn gigatoken_rs<'py>(py: Python, m: &Bound<'py, PyModule>) -> PyResult<()> {
     m.add_class::<padding::PadTruncate>()?;
     m.add_class::<BPETokenizer>()?;
     m.add_class::<SentencePieceTokenizer>()?;
+    m.add_class::<UnigramTokenizer>()?;
     m.add_function(wrap_pyfunction!(pretokenizer, m)?)?;
     m.add_function(wrap_pyfunction!(pretokenized_counts, m)?)?;
     m.add_function(wrap_pyfunction!(load_hf_json, m)?)?;

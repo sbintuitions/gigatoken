@@ -141,7 +141,12 @@ class HFCompat:
         self._tokenizer = tokenizer
         config = tokenizer._hf_config()
         added = config.get("added_tokens") or []
-        self._model_vocab: dict[str, int] = {str(tok): int(i) for tok, i in config["model"]["vocab"].items()}
+        model_vocab = config["model"]["vocab"]
+        if isinstance(model_vocab, dict):
+            self._model_vocab: dict[str, int] = {str(tok): int(i) for tok, i in model_vocab.items()}
+        else:
+            # Unigram's vocab is a [piece, score] list; ids are positions.
+            self._model_vocab = {str(tok): int(i) for i, (tok, _score) in enumerate(model_vocab)}
         self._added_tokens: dict[str, int] = {str(t["content"]): int(t["id"]) for t in added}
         self._special_ids = frozenset(int(t["id"]) for t in added if t.get("special"))
         self._id_to_token: dict[int, str] = {i: tok for tok, i in self._model_vocab.items()}

@@ -1,6 +1,7 @@
 pub(crate) mod pretoken_cache;
 pub mod sentencepiece;
 pub mod tiktoken;
+pub mod unigram;
 
 /// Ask the kernel for 2 MiB pages over `[ptr, ptr + bytes)` before first
 /// touch. Huge pages cut the fault count of faulting in a multi-GB buffer
@@ -1098,6 +1099,7 @@ pub fn simple_bpe_merge<S: std::hash::BuildHasher>(
 // Re-export the main types so existing `use crate::bpe::Tokenizer` still works.
 pub use sentencepiece::SentencePieceBPE;
 pub use tiktoken::Tokenizer;
+pub use unigram::UnigramTokenizer;
 
 #[cfg(test)]
 mod tests {

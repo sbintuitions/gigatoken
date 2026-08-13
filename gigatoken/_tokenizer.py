@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 from gigatoken._load.hf import capture_named_special_tokens, to_tokenizer_json, try_load_from_config
 from gigatoken._load.tiktoken import ENCODINGS
 from gigatoken._parallel import resolve_parallel
-from gigatoken.gigatoken_rs import BPETokenizer, PadTruncate, SentencePieceTokenizer, load_hf_json
+from gigatoken.gigatoken_rs import BPETokenizer, PadTruncate, SentencePieceTokenizer, UnigramTokenizer, load_hf_json
 
 if TYPE_CHECKING:
     from os import PathLike
@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from gigatoken._tiktoken_compat import TiktokenCompat
     from gigatoken.gigatoken_rs import BytesSource, FileSource, _WrapTruncate
 
-_BACKEND_TYPES = (BPETokenizer, SentencePieceTokenizer)
+_BACKEND_TYPES = (BPETokenizer, SentencePieceTokenizer, UnigramTokenizer)
 
 
 class Tokenizer:
@@ -37,7 +37,7 @@ class Tokenizer:
     already-initialized HuggingFace tokenizer (a `tokenizers.Tokenizer` or a
     `transformers` tokenizer, fast or slow), or from an existing Rust backend
     instance. The right backend — byte-level BPE or SentencePiece BPE with
-    byte fallback — is chosen automatically from the tokenizer's
+    byte fallback, or Unigram — is chosen automatically from the tokenizer's
     configuration.
 
     For drop-in use in code written against another tokenizer API, wrap it

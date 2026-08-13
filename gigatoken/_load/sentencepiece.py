@@ -29,6 +29,7 @@ _PIECE_PIECE = 1
 _PIECE_SCORE = 2
 _PIECE_TYPE = 3
 _TRAINER_MODEL_TYPE = 3
+_TRAINER_UNK_ID = 40
 _TRAINER_TREAT_WHITESPACE_AS_SUFFIX = 24
 _TRAINER_BYTE_FALLBACK = 35
 _TRAINER_UNK_PIECE = 45
@@ -84,8 +85,10 @@ def _scalars(buf: bytes) -> dict[int, int | bytes]:
 def sentencepiece_to_tokenizer_json(data: bytes) -> str:
     """tokenizer.json contents equivalent to a sentencepiece `.model`.
 
-    Only BPE models (`model_type: BPE`) with byte fallback are supported —
-    the same class the Rust SentencePiece backend implements.
+    Supports BPE models (`model_type: BPE`) with byte fallback — the class
+    the Rust SentencePiece backend implements — and Unigram models
+    (`model_type: UNIGRAM`), with or without byte fallback, for the Unigram
+    backend.
     """
     pieces: list[tuple[str, float, int]] = []  # (piece, score, type)
     trainer: dict[int, int | bytes] = {}
@@ -112,11 +115,12 @@ def sentencepiece_to_tokenizer_json(data: bytes) -> str:
     if not pieces:
         raise ValueError("not a sentencepiece model: no pieces found")
     model_type = trainer.get(_TRAINER_MODEL_TYPE, 1)
-    if model_type != 2:
+    if model_type not in (1, 2):
         kind = {1: "unigram", 2: "BPE", 3: "word", 4: "char"}.get(model_type, model_type)
-        raise ValueError(f"only BPE sentencepiece models are supported, got model_type {kind!r}")
-    if not trainer.get(_TRAINER_BYTE_FALLBACK, 0):
-        raise ValueError("only byte_fallback sentencepiece models are supported")
+        raise ValueError(f"only BPE and unigram sentencepiece models are supported, got model_type {kind!r}")
+    byte_fallback = bool(trainer.get(_TRAINER_BYTE_FALLBACK, 0))
+    if model_type == 2 and not byte_fallback:
+        raise ValueError("only byte_fallback sentencepiece BPE models are supported")
     if not normspec.get(_NORM_ESCAPE_WHITESPACES, 1):
         raise ValueError("sentencepiece models with escape_whitespaces=false are not supported")
     if trainer.get(_TRAINER_TREAT_WHITESPACE_AS_SUFFIX, 0):
@@ -153,16 +157,21 @@ def sentencepiece_to_tokenizer_json(data: bytes) -> str:
         if piece_type in (_TYPE_CONTROL, _TYPE_USER_DEFINED)
     ]
 
-    tokenizer_json = {
-        "version": "1.0",
-        "truncation": None,
-        "padding": None,
-        "added_tokens": added_tokens,
-        "normalizer": {"type": "Sequence", "normalizers": normalizers},
-        "pre_tokenizer": None,
-        "post_processor": None,
-        "decoder": None,
-        "model": {
+    if model_type == 1:
+        # Unigram: piece order == token ids, with per-piece log scores.
+        # `unk_id` comes from the trainer spec, falling back to the first
+        # UNKNOWN-type piece.
+        unk_id = trainer.get(_TRAINER_UNK_ID)
+        if not isinstance(unk_id, int):
+            unk_id = next((i for i, (_, _, t) in enumerate(pieces) if t == _TYPE_UNKNOWN), 0)
+        model: dict[str, Any] = {
+            "type": "Unigram",
+            "unk_id": unk_id,
+            "byte_fallback": byte_fallback,
+            "vocab": [[piece, score] for piece, score, _ in pieces],
+        }
+    else:
+        model = {
             "type": "BPE",
             "dropout": None,
             "unk_token": unk_piece.decode("utf-8"),
@@ -173,7 +182,18 @@ def sentencepiece_to_tokenizer_json(data: bytes) -> str:
             "ignore_merges": False,
             "vocab": vocab,
             "merges": _generate_merges(vocab, scores),
-        },
+        }
+
+    tokenizer_json = {
+        "version": "1.0",
+        "truncation": None,
+        "padding": None,
+        "added_tokens": added_tokens,
+        "normalizer": {"type": "Sequence", "normalizers": normalizers},
+        "pre_tokenizer": None,
+        "post_processor": None,
+        "decoder": None,
+        "model": model,
     }
     return json.dumps(tokenizer_json, ensure_ascii=False)
 

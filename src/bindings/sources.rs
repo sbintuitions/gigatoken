@@ -208,7 +208,7 @@ pub(crate) fn encode_files_ragged<'py>(
     py: Python<'py>,
     source: &Bound<'py, PyAny>,
     parallel: bool,
-    encode: impl FnOnce(&[&[u8]], &DocFormat) -> (Vec<u32>, Vec<i64>) + Send,
+    encode: impl FnOnce(&[&[u8]], &DocFormat) -> PyResult<(Vec<u32>, Vec<i64>)> + Send,
 ) -> PyResult<Bound<'py, PyAny>> {
     let (paths, format) = resolve_files_source(source)?;
     let (flat, counts) = py.detach(|| -> PyResult<_> {
@@ -218,11 +218,11 @@ pub(crate) fn encode_files_ragged<'py>(
         if let DocFormat::Parquet { column } = &format {
             let docs = load_parquet_docs(&paths, column, parallel)?;
             let bytes: Vec<&[u8]> = docs.iter().map(|d| d.as_slice()).collect();
-            return Ok(encode(&bytes, &DocFormat::Text { separator: None }));
+            return encode(&bytes, &DocFormat::Text { separator: None });
         }
         let files = load_files(&paths, parallel)?;
         let bytes: Vec<&[u8]> = files.iter().map(|f| f.as_bytes()).collect();
-        Ok(encode(&bytes, &format))
+        encode(&bytes, &format)
     })?;
     super::bridge::ragged_to_python(py, flat, counts)
 }
