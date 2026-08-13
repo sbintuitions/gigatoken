@@ -306,6 +306,37 @@ pub(crate) fn apply_metaspace<'a>(
     s
 }
 
+/// [`apply_metaspace`] writing into a reusable scratch buffer rather than
+/// allocating (the Unigram path calls this per chunk; the per-chunk String
+/// showed at ~10% of encode on space-heavy text). Returns either the input
+/// (no Metaspace configured) or the scratch contents.
+pub(crate) fn apply_metaspace_into<'a>(
+    metaspace: &Option<Metaspace>,
+    input: &'a str,
+    first_chunk: bool,
+    scratch: &'a mut String,
+) -> &'a str {
+    let Some(ms) = metaspace else {
+        return input;
+    };
+    scratch.clear();
+    scratch.reserve(input.len() + SENTENCEPIECE_SPACE_STR.len());
+    // After the space → ▁ replacement the text starts with ▁ iff the input
+    // started with ' ' or with ▁ already.
+    let starts_marked =
+        input.starts_with(' ') || input.starts_with(SENTENCEPIECE_SPACE);
+    let prepend = match ms.prepend {
+        PrependScheme::Always => true,
+        PrependScheme::First => first_chunk,
+        PrependScheme::Never => false,
+    };
+    if prepend && !input.is_empty() && !starts_marked {
+        scratch.push_str(SENTENCEPIECE_SPACE_STR);
+    }
+    scratch.extend(input.chars().map(|c| if c == ' ' { SENTENCEPIECE_SPACE } else { c }));
+    scratch
+}
+
 /// A tokenizer that mirrors SentencePiece BPE with `byte_fallback`.
 ///
 /// This struct holds the immutable model data (vocab, merges, added tokens,

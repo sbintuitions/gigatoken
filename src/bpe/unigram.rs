@@ -18,7 +18,7 @@
 //! table; pieces carry the log scores that the Viterbi DP maximizes.
 
 use crate::bpe::sentencepiece::{
-    AddedTokenSpec, Metaspace, NormOp, PrependScheme, apply_metaspace, apply_norm_ops,
+    AddedTokenSpec, Metaspace, NormOp, PrependScheme, apply_metaspace_into, apply_norm_ops,
 };
 use crate::token::TokenId;
 use eyre::{Result, ensure};
@@ -323,8 +323,13 @@ impl UnigramTokenizer {
         let normed = apply_norm_ops(&self.norm_ops, text);
 
         if self.norm_added_tokens.is_empty() {
-            let final_text = apply_metaspace(&self.metaspace, normed, first_section);
-            return self.encode_normalized_cb(state, &final_text, f);
+            // Metaspace writes into the state's reusable scratch, not a
+            // per-chunk allocation.
+            let mut buf = std::mem::take(&mut state.norm_buf);
+            let final_text = apply_metaspace_into(&self.metaspace, &normed, first_section, &mut buf);
+            let result = self.encode_normalized_cb(state, final_text, f);
+            state.norm_buf = buf;
+            return result;
         }
 
         let mut remaining: &str = &normed;
@@ -338,9 +343,11 @@ impl UnigramTokenizer {
                         &remaining[..pos]
                     };
                     if !part.is_empty() {
-                        let final_text =
-                            apply_metaspace(&self.metaspace, std::borrow::Cow::Borrowed(part), first);
-                        self.encode_normalized_cb(state, &final_text, f)?;
+                        let mut buf = std::mem::take(&mut state.norm_buf);
+                        let final_text = apply_metaspace_into(&self.metaspace, part, first, &mut buf);
+                        let result = self.encode_normalized_cb(state, final_text, f);
+                        state.norm_buf = buf;
+                        result?;
                     }
                     f(&[spec.id]);
                     let mut rest = &remaining[pos + spec.content.len()..];
@@ -351,9 +358,11 @@ impl UnigramTokenizer {
                     first = false;
                 }
                 None => {
-                    let final_text =
-                        apply_metaspace(&self.metaspace, std::borrow::Cow::Borrowed(remaining), first);
-                    self.encode_normalized_cb(state, &final_text, f)?;
+                    let mut buf = std::mem::take(&mut state.norm_buf);
+                    let final_text = apply_metaspace_into(&self.metaspace, remaining, first, &mut buf);
+                    let result = self.encode_normalized_cb(state, final_text, f);
+                    state.norm_buf = buf;
+                    result?;
                     break;
                 }
             }
@@ -377,21 +386,30 @@ impl UnigramTokenizer {
         let size = bytes.len();
         state.begin(size);
 
-        // Match collection: one overlapping scan of the whole text (matches
-        // reported with byte offsets), bucketed per start byte; only
-        // positions that received a match get cleared (via `touched`),
-        // never a sweep over all positions. Buckets keep capacity.
-        let mut matches = std::mem::take(&mut state.matches);
+        // Match collection: one overlapping scan of the whole text into ONE
+        // flat arena, hung as per-position singly-linked chains off `heads`
+        // (no per-position Vec headers; the whole frontier is one linear
+        // write). Positions getting ≥1 hit are recorded in `touched` and
+        // only those heads are cleared afterwards. Chain order is provably
+        // irrelevant (no two distinct pieces share (start, end)).
+        let mut heads = std::mem::take(&mut state.heads);
+        let mut arena = std::mem::take(&mut state.arena);
         let mut touched = std::mem::take(&mut state.touched);
-        if matches.len() < size + 1 {
-            matches.resize(size + 1, Vec::new());
+        if heads.len() < size + 1 {
+            heads.resize(size + 1, NO_CAND);
         }
+        arena.clear();
         for m in self.matcher.find_overlapping_iter(input) {
-            let bucket = &mut matches[m.start()];
-            if bucket.is_empty() {
-                touched.push(m.start() as u32);
+            let start = m.start();
+            if heads[start] == NO_CAND {
+                touched.push(start as u32);
             }
-            bucket.push(((m.end() - m.start()) as u32, TokenId::from(m.value())));
+            arena.push(Cand {
+                len: (m.end() - start) as u32,
+                id: m.value(),
+                next: heads[start],
+            });
+            heads[start] = arena.len() as u32 - 1;
         }
 
         let unk_score = self.min_score - UNK_PENALTY;
@@ -401,18 +419,27 @@ impl UnigramTokenizer {
             let till = state.score_of(starts_at);
             let mblen = UTF8_LEN[bytes[starts_at] as usize] as usize;
             let mut has_single_node = false;
-            for &(len, id) in &matches[starts_at] {
-                state.update(starts_at + len as usize, scores[id.0 as usize] + till, starts_at, id.0);
-                has_single_node |= len as usize == mblen;
+            let mut c = heads[starts_at];
+            while c != NO_CAND {
+                let cand = &arena[c as usize];
+                state.update(
+                    starts_at + cand.len as usize,
+                    scores[cand.id as usize] + till,
+                    starts_at,
+                    cand.id,
+                );
+                has_single_node |= cand.len as usize == mblen;
+                c = cand.next;
             }
             if !has_single_node {
                 let Some(unk_id) = self.unk_id else {
                     for &p in &touched {
-                        matches[p as usize].clear();
+                        heads[p as usize] = NO_CAND;
                     }
                     touched.clear();
                     state.touched = touched;
-                    state.matches = matches;
+                    state.arena = arena;
+                    state.heads = heads;
                     return Err(missing_unk_err());
                 };
                 state.update(starts_at + mblen, unk_score + till, starts_at, unk_id.0);
@@ -420,14 +447,14 @@ impl UnigramTokenizer {
             starts_at += mblen;
         }
 
-        // Buckets empty between encodes: only positions that received a
-        // match get cleared.
+        // Heads reset to empty only where a candidate landed.
         for &p in &touched {
-            matches[p as usize].clear();
+            heads[p as usize] = NO_CAND;
         }
         touched.clear();
         state.touched = touched;
-        state.matches = matches;
+        state.arena = arena;
+        state.heads = heads;
 
         // Backtrack into spans (id, start, end), fused-unk runs extended
         // backwards to one span — HF pushes each unk node's string onto a
@@ -453,7 +480,8 @@ impl UnigramTokenizer {
         }
         // Emit in text order (spans were built backwards).
         let unk = self.unk_id.map(|u| u.0);
-        let mut out: Vec<TokenId> = Vec::new();
+        let mut out = std::mem::take(&mut state.out_tokens);
+        out.clear();
         for &(id, start, end) in state.spans.iter().rev() {
             if Some(id) != unk {
                 out.push(TokenId(id));
@@ -488,7 +516,8 @@ impl UnigramTokenizer {
                 None => out.push(self.unk_id.ok_or_else(missing_unk_err)?),
             }
         }
-        f(&out);
+        state.out_tokens = out;
+        f(&state.out_tokens);
         Ok(())
     }
 
@@ -655,26 +684,54 @@ struct DpNode {
 /// to it; the match buckets keep their capacity across encodes. There is
 /// no unit cache — Unigram's absolute score accumulation makes ties
 /// context-sensitive, so cached substring results could flip tie breaks.
+/// Per-thread scratch for the Viterbi DP: the DP node array is "cleared"
+/// per encode by bumping a generation stamp (`begin`); match candidates
+/// live in ONE flat arena, with per-position chains hung off `heads`
+/// (singly-linked, newest first — order provably irrelevant: two distinct
+/// pieces can never share (start, end)). There is no unit cache —
+/// Unigram's absolute score accumulation makes ties context-sensitive, so
+/// cached substring results could flip tie breaks.
 pub struct UnigramEncodeState {
-    /// Per byte-start matches as `(byte_len, token id)`. Invariant: every
-    /// bucket is EMPTY between encodes, cleared through `touched`.
-    matches: Vec<Vec<(u32, TokenId)>>,
-    /// Start positions that received ≥1 match in the current encode.
+    /// Per byte-start first-candidate index into `arena`, or NO_CAND.
+    heads: Vec<u32>,
+    /// Flat candidate storage, one entry per matcher hit.
+    arena: Vec<Cand>,
+    /// Positions that received ≥1 candidate in the current encode (only
+    /// those heads get cleared afterwards; the head array is otherwise
+    /// treated as empty-by-invariant).
     touched: Vec<u32>,
     /// DP nodes indexed by byte position (see [`DpNode`]).
     nodes: Vec<DpNode>,
     cur_epoch: u32,
+    /// Reusable buffer for the normalized/Metaspace-transformed chunk.
+    norm_buf: String,
+    /// Reusable assembled output run handed to the emit callback.
+    out_tokens: Vec<TokenId>,
     /// Backtracked (id, start, end) spans, built in reverse text order.
     spans: Vec<(u32, u32, u32)>,
 }
 
+/// One match candidate in the arena: the piece's byte length and token id,
+/// linked from the position's chain head.
+#[derive(Clone, Copy)]
+struct Cand {
+    len: u32,
+    id: u32,
+    next: u32, // next in chain, or NO_CAND
+}
+
+const NO_CAND: u32 = u32::MAX;
+
 impl UnigramEncodeState {
     pub fn new() -> Self {
         UnigramEncodeState {
-            matches: Vec::new(),
+            heads: Vec::new(),
+            arena: Vec::new(),
             touched: Vec::new(),
             nodes: Vec::new(),
             cur_epoch: 0,
+            norm_buf: String::new(),
+            out_tokens: Vec::new(),
             spans: Vec::new(),
         }
     }
