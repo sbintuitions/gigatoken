@@ -58,12 +58,12 @@ pub struct UnigramTokenizer {
     pub(crate) byte_fallback: bool,
     /// Token id of each byte's `<0xHH>` entry (None when absent).
     pub(crate) byte_fallback_ids: [Option<TokenId>; 256],
-    /// Double-array Aho-Corasick automaton over the piece strings; one
-    /// overlapping scan reports every match in the text (matches land on
-    /// char boundaries anyway, pieces being valid UTF-8). Measured much
-    /// faster here than aho-corasick's contiguous NFA overlapping scan.
-    /// Match values are token ids already (deduplicated last-wins at build).
-    matcher: daachorse::bytewise::DoubleArrayAhoCorasick<u32>,
+    /// Charwise double-array Aho-Corasick over the piece strings: one
+    /// overlapping scan reports every match (transitions step in whole
+    /// UTF-8 code points, cheaper than bytewise on multibyte text), with
+    /// byte offsets out. Match values are token ids (deduplicated last-wins
+    /// at build).
+    matcher: daachorse::charwise::CharwiseDoubleArrayAhoCorasick<u32>,
     /// Added tokens with `normalized: false`, matched in the raw input.
     pub(crate) added_tokens: Vec<AddedTokenSpec>,
     /// Added tokens with `normalized: true`, matched (with pre-normalized
@@ -162,14 +162,14 @@ impl UnigramTokenizer {
         // token_to_ids id (last-wins) as the value. Empty pieces can sit in
         // `pieces`/token_to_ids (HF keeps them) but are no match candidates:
         // a zero-length arc would loop the DP.
-        let mut uniq: HashMap<&[u8], u32, FxBuildHasher> =
+        let mut uniq: HashMap<&str, u32, FxBuildHasher> =
             HashMap::with_capacity_and_hasher(pieces.len(), FxBuildHasher);
         for piece in &pieces {
             if !piece.is_empty() {
-                uniq.insert(piece.as_bytes(), token_to_ids[&**piece].0);
+                uniq.insert(&**piece, token_to_ids[&**piece].0);
             }
         }
-        let matcher = daachorse::bytewise::DoubleArrayAhoCorasick::with_values(uniq)
+        let matcher = daachorse::charwise::CharwiseDoubleArrayAhoCorasick::with_values(uniq)
             .map_err(|e| eyre::eyre!("failed to build unigram matcher: {e}"))?;
 
         let mut byte_fallback_ids = [None; 256];
@@ -377,17 +377,16 @@ impl UnigramTokenizer {
         let size = bytes.len();
         state.begin(size);
 
-        // Match collection: one overlapping scan of the whole text, bucketed
-        // per start position; only positions that received a match get
-        // cleared (via `touched`), never a sweep over all positions. Buckets
-        // keep capacity across encodes. Both are detached from `state` so it
-        // stays borrowable in the DP loop.
+        // Match collection: one overlapping scan of the whole text (matches
+        // reported with byte offsets), bucketed per start byte; only
+        // positions that received a match get cleared (via `touched`),
+        // never a sweep over all positions. Buckets keep capacity.
         let mut matches = std::mem::take(&mut state.matches);
         let mut touched = std::mem::take(&mut state.touched);
         if matches.len() < size + 1 {
             matches.resize(size + 1, Vec::new());
         }
-        for m in self.matcher.find_overlapping_iter(bytes) {
+        for m in self.matcher.find_overlapping_iter(input) {
             let bucket = &mut matches[m.start()];
             if bucket.is_empty() {
                 touched.push(m.start() as u32);
@@ -606,8 +605,9 @@ fn find_added_token<'s>(
     best
 }
 
-/// UTF-8 character byte length from the lead byte — `starts_at` is always a
-/// char boundary (advanced by it), so the continuation-byte case (1) is
+
+/// UTF-8 character byte length from the lead byte — positions stepped here
+/// are always char boundaries, so the continuation-byte case (1) is
 /// unreachable in practice.
 const UTF8_LEN: [u32; 256] = {
     let mut t = [1u32; 256];
